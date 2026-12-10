@@ -11,6 +11,11 @@
           '  and our base
           a href="/pages/aibasequality" Quality Checks
           ' !
+  p
+    strong
+      ' Please check it isn't already here with
+      a href="/search/reverse" reverse search.
+
   / todo: extract this
   h4 Select an image
   .image-other

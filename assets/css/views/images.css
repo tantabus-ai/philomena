@@ -153,8 +153,9 @@ div.image-container video {
 }
 
 .image-scaled {
+  width: auto;
+  height: auto;
   max-width: 100%;
-  max-height: 100%;
 }
 
 /* Due to the address bar hiding/reappearing in mobile browsers, viewport
@@ -167,6 +168,7 @@ div.image-container video {
 
 .image-partscaled {
   max-width: 100%;
+  height: auto;
 }
 
 .image-description {
@@ -182,7 +184,7 @@ div.image-container video {
 }
 
 .js-source-link {
-  word-wrap: break-word;
+  overflow-wrap: break-word;
 }
 
 div.image-container img,
