@@ -374,10 +374,21 @@ defmodule Philomena.Users.User do
     user
     |> cast(attrs, [:name])
     |> validate_name()
+    |> validate_name_changed()
     |> put_slug()
     |> unique_constraints()
     |> put_change(:last_renamed_at, DateTime.utc_now(:second))
   end
+
+  defp validate_name_changed(%{valid?: true, data: user} = changeset) do
+    if get_field(changeset, :name) == user.name do
+      add_error(changeset, :name, "must be different from your current name")
+    else
+      changeset
+    end
+  end
+
+  defp validate_name_changed(changeset), do: changeset
 
   def avatar_changeset(user, attrs) do
     user
@@ -527,33 +538,18 @@ defmodule Philomena.Users.User do
     end)
   end
 
-  def totp_qrcode(user) do
-    secret = totp_secret(user)
-
-    provisioning_uri = %URI{
-      scheme: "otpauth",
-      host: "totp",
-      path: "/Tantabus:" <> user.email,
-      query:
-        URI.encode_query(%{
-          secret: secret,
-          issuer: "Tantabus"
-        })
-    }
-
-    png =
-      QRCode.to_png(URI.to_string(provisioning_uri))
-      |> Base.encode64()
-
-    "data:image/png;base64," <> png
-  end
-
   def totp_secret(user) do
     Philomena.Users.Encryptor.decrypt_model(
       user.encrypted_otp_secret,
       user.encrypted_otp_secret_iv,
       user.encrypted_otp_secret_salt
     )
+  end
+
+  def binary_totp_secret(user) do
+    user
+    |> totp_secret()
+    |> Base.decode32!(case: :mixed, padding: false)
   end
 
   def clear_recent_filters_changeset(user) do
@@ -614,8 +610,13 @@ defmodule Philomena.Users.User do
   defp totp_valid?(user, token) do
     case Integer.parse(token) do
       {int_token, _rest} ->
+        time = System.os_time(:second)
+        secret = binary_totp_secret(user)
+
         int_token != user.consumed_timestep and
-          :pot.valid_totp(token, totp_secret(user), window: 1)
+          (NimbleTOTP.valid?(secret, token, time: time) or
+             NimbleTOTP.valid?(secret, token, time: time - 30) or
+             NimbleTOTP.valid?(secret, token, time: time + 30))
 
       _error ->
         false

@@ -10,6 +10,7 @@ defmodule Philomena.UsersTest do
   import Philomena.UserFingerprintsFixtures
   import Philomena.FiltersFixtures
   import Philomena.RulesFixtures
+  import Philomena.TotpHelpers
   alias Philomena.Roles.Role
   alias Philomena.ModerationLogs.{ModerationLog, Paths}
   alias Philomena.Reports.Report
@@ -44,8 +45,6 @@ defmodule Philomena.UsersTest do
     png_upload()
     |> Upload.from_plug()
   end
-
-  defp valid_totp_code(user), do: :pot.totp(User.totp_secret(user))
 
   # Controller-shaped params for enabling or disabling TOTP: current password
   # plus a live second-factor code computed from the user's stored secret.
@@ -1380,6 +1379,23 @@ defmodule Philomena.UsersTest do
                Users.update_name(actor(user), %{"name" => ""})
 
       assert %{name: ["can't be blank"]} = errors_on(changeset)
+    end
+
+    test "the current name is rejected without consuming the rename attempt" do
+      user = renameable_user()
+
+      for name <- [user.name, "  #{user.name}  "] do
+        assert {:error, %Ecto.Changeset{} = changeset} =
+                 Users.update_name(actor(user), %{"name" => name})
+
+        assert %{name: ["must be different from your current name"]} = errors_on(changeset)
+        stored = Users.fetch_user_for_worker!(user.id)
+        assert stored.name == user.name
+        assert stored.last_renamed_at == user.last_renamed_at
+        refute Repo.get_by(Philomena.UserNameChanges.UserNameChange, user_id: user.id)
+      end
+
+      assert {:ok, _} = Users.update_name(actor(user), %{"name" => "actually_renamed"})
     end
 
     test "a case variant of another user's name is a rejected changeset" do

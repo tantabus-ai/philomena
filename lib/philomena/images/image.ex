@@ -19,7 +19,6 @@ defmodule Philomena.Images.Image do
   alias Philomena.TagChanges.TagChange
   alias Philomena.Reports.Report
 
-  alias Philomena.Images.Image
   alias Philomena.Images.TagDiffer
   alias Philomena.Images.SourceDiffer
   alias Philomena.Images.TagValidator
@@ -90,6 +89,7 @@ defmodule Philomena.Images.Image do
     field :hides_count, :integer, default: 0
     field :approved, :boolean
 
+    field :desired_tags, {:array, :any}, default: [], virtual: true
     field :removed_tags, {:array, :any}, default: [], virtual: true
     field :added_tags, {:array, :any}, default: [], virtual: true
     field :removed_sources, {:array, :any}, default: [], virtual: true
@@ -202,18 +202,16 @@ defmodule Philomena.Images.Image do
       message: "(#{attrs["image_mime_type"]}) is invalid"
     )
     |> check_dimensions()
-    |> prepare_changes(fn changeset ->
-      # This is just to give a nicer validation failure error message within Ecto.
-      # The image sha512 field has a real unique constraint.
-      sha512 = fetch_field!(changeset, :image_orig_sha512_hash)
-      other_image = changeset.repo.get_by(Image, image_orig_sha512_hash: sha512)
+  end
 
-      if is_nil(other_image) or other_image.id == changeset.data.id do
-        changeset
-      else
-        add_error(changeset, :image, "has already been uploaded: it's image #{other_image.id}")
-      end
-    end)
+  def validate_orig_sha512_hash(changeset, image_id) do
+    # This is to give a nicer validation failure error message within Ecto.
+    # TODO: add a real database-level unique constraint
+    if image_id do
+      add_error(changeset, :image, "has already been uploaded: it's image #{image_id}")
+    else
+      changeset
+    end
   end
 
   defp check_dimensions(changeset) do
@@ -297,7 +295,9 @@ defmodule Philomena.Images.Image do
       :image_size,
       :image_width,
       :image_height,
-      :image_aspect_ratio
+      :image_aspect_ratio,
+      :image_is_animated,
+      :image_duration
     ])
     |> change(thumbnails_generated: true, duplication_checked: true)
   end
@@ -309,7 +309,9 @@ defmodule Philomena.Images.Image do
       :image_size,
       :image_width,
       :image_height,
-      :image_aspect_ratio
+      :image_aspect_ratio,
+      :image_is_animated,
+      :image_duration
     ])
     |> change(processed: true)
   end

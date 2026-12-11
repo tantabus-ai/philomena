@@ -8,6 +8,7 @@ defmodule Philomena.Images do
   """
 
   import Ecto.Query, warn: false
+  import Philomena.Query.Unnest
 
   import Philomena.Authorization,
     only: [authorize: 3, verify_not_banned: 1, verify_write_access: 1]
@@ -16,6 +17,7 @@ defmodule Philomena.Images do
 
   alias Philomena.Multi
   alias Philomena.Repo
+  alias Philomena.Events
 
   alias PhilomenaQuery.Search
   alias Philomena.ThumbnailWorker
@@ -32,6 +34,7 @@ defmodule Philomena.Images do
   alias Philomena.Images.SourceDiffer
   alias Philomena.Images.TagDiffer
   alias Philomena.Images.TagInputForm
+  alias Philomena.Images.TagValidator
   alias Philomena.Images.BatchTagForm
   alias Philomena.Images.VoteForm
   alias Philomena.Images.Subscription
@@ -48,8 +51,10 @@ defmodule Philomena.Images do
   alias Philomena.ImageHides
   alias Philomena.ImageFaves
   alias Philomena.SourceChanges
+  alias Philomena.SourceChanges.SourceChange
   alias Philomena.TagChanges
   alias Philomena.TagChanges.Limits
+  alias Philomena.TagChanges.TagChange
   alias Philomena.Tags
   alias Philomena.UserStatistics
   alias Philomena.Tags.Tag
@@ -65,8 +70,6 @@ defmodule Philomena.Images do
   alias Philomena.SourceChanges.SourceChange
   alias Philomena.Users
   alias Philomena.Users.User
-  alias PhilomenaWeb.Api.Json.ImageView
-  alias PhilomenaWeb.Endpoint
   alias PhilomenaQuery.Batch
 
   @source_update_window 5
@@ -119,76 +122,53 @@ defmodule Philomena.Images do
   ## Event broadcasting
 
   defp broadcast_image_create(image) do
-    Endpoint.broadcast!(
-      "firehose",
-      "image:create",
-      ImageView.render("show.json", %{image: image, interactions: []})
-    )
+    Events.broadcast(%Events.ImageCreate{image: image})
   end
 
   defp broadcast_image_update(image) do
-    Endpoint.broadcast!(
-      "firehose",
-      "image:update",
-      ImageView.render("show.json", %{image: image, interactions: []})
-    )
+    Events.broadcast(%Events.ImageUpdate{image: image})
   end
 
   defp broadcast_description_update(image, old_description) do
-    Endpoint.broadcast!(
-      "firehose",
-      "image:description_update",
-      %{image_id: image.id, added: image.description, removed: old_description}
-    )
+    Events.broadcast(%Events.ImageDescriptionUpdate{
+      image_id: image.id,
+      new_description: image.description,
+      old_description: old_description
+    })
 
     broadcast_image_update(image)
   end
 
   defp broadcast_source_update(image, added, removed) do
-    Endpoint.broadcast!(
-      "firehose",
-      "image:source_update",
-      %{image_id: image.id, added: [added], removed: [removed]}
-    )
+    Events.broadcast(%Events.ImageSourceUpdate{
+      image_id: image.id,
+      added_sources: added,
+      removed_sources: removed
+    })
 
     broadcast_image_update(image)
   end
 
   defp broadcast_tag_update(image, added, removed) do
-    Endpoint.broadcast!(
-      "firehose",
-      "image:tag_update",
-      %{
-        image_id: image.id,
-        added: Enum.map(added, & &1.name),
-        removed: Enum.map(removed, & &1.name)
-      }
-    )
+    Events.broadcast(%Events.ImageTagUpdate{
+      image_id: image.id,
+      added_tag_names: Enum.map(added, & &1.name),
+      removed_tag_names: Enum.map(removed, & &1.name)
+    })
 
     broadcast_image_update(image)
   end
 
   defp broadcast_image_merge(image, duplicate_of_image) do
-    Endpoint.broadcast!(
-      "firehose",
-      "image:merge",
-      %{
-        image: ImageView.render("image.json", %{image: image}),
-        duplicate_of_image: ImageView.render("image.json", %{image: duplicate_of_image})
-      }
-    )
+    Events.broadcast(%Events.ImageMerge{image: image, duplicate_of_image: duplicate_of_image})
   end
 
   defp broadcast_batch_update(image_ids, added_tags, removed_tags) do
-    Endpoint.broadcast!(
-      "firehose",
-      "image:batch_tag_update",
-      %{
-        image_ids: image_ids,
-        added: Enum.map(added_tags, & &1.name),
-        removed: Enum.map(removed_tags, & &1.name)
-      }
-    )
+    Events.broadcast(%Events.ImageBatchUpdate{
+      image_ids: image_ids,
+      added_tag_names: Enum.map(added_tags, & &1.name),
+      removed_tag_names: Enum.map(removed_tags, & &1.name)
+    })
   end
 
   ## Moderation and lifecycle
@@ -244,10 +224,26 @@ defmodule Philomena.Images do
     end
   end
 
-  defp update_loaded_sources(%Image{} = image, %Actor{} = actor, %SourceInputForm{} = form) do
-    %{added: added_sources, removed: removed_sources} =
-      SourceDiffer.diff_inputs(form.old_sources, form.sources)
+  defp apply_taggings(%Multi{} = multi, image_step) do
+    multi
+    |> Multi.insert_all(:inserted_taggings, Tagging, fn
+      %{^image_step => %{id: image_id, added_tags: added}} ->
+        pairs = Enum.map(added, &{image_id, &1.id})
 
+        from pair in unnest(pairs, image_id: :integer, tag_id: :integer),
+          select: %{image_id: pair.image_id, tag_id: pair.tag_id}
+    end)
+    |> Multi.delete_all(:deleted_taggings, fn
+      %{^image_step => %{id: image_id, removed_tags: removed}} ->
+        pairs = Enum.map(removed, &{image_id, &1.id})
+
+        from t in Tagging,
+          join: pair in unnest(pairs, image_id: :integer, tag_id: :integer),
+          on: t.image_id == pair.image_id and t.tag_id == pair.tag_id
+    end)
+  end
+
+  defp update_loaded_sources(%Image{} = image, %Actor{} = actor, added_sources, removed_sources) do
     Multi.new()
     |> Multi.reserve_action(
       fn -> RateLimiter.record_action(actor, :source_update, @source_update_window) end,
@@ -289,13 +285,7 @@ defmodule Philomena.Images do
     end
   end
 
-  defp update_loaded_tags(%Image{} = image, %Actor{} = actor, %TagInputForm{} = form) do
-    %{added: added_tag_names, removed: removed_tag_names} =
-      TagDiffer.diff_inputs(
-        form.old_tag_input,
-        form.tag_input
-      )
-
+  defp update_loaded_tags(%Image{} = image, %Actor{} = actor, added_tag_names, removed_tag_names) do
     Multi.new()
     |> Multi.reserve_action(
       fn -> RateLimiter.record_action(actor, :tag_update, @tag_update_window) end,
@@ -320,6 +310,7 @@ defmodule Philomena.Images do
           {:error, :no_change}
         end
     end)
+    |> apply_taggings(:image)
     |> Multi.run(:check_limits, fn _repo, %{image: image} ->
       record_tag_change_limits(image, actor)
     end)
@@ -336,7 +327,7 @@ defmodule Philomena.Images do
     |> UserStatistics.put_increment(actor.user, :metadata_updates_count)
     |> put_reindex_image(:image)
     |> Multi.on_commit(fn %{image: %{added_tags: added, removed_tags: removed} = image} ->
-      image = Repo.preload(image, [:user, :sources, tags: :aliases])
+      image = Repo.preload(image, [:user, :sources, tags: :aliases], force: true)
       Comments.reindex_comments_on_image(image)
       broadcast_tag_update(image, added, removed)
     end)
@@ -513,6 +504,29 @@ defmodule Philomena.Images do
 
   ## Media processing
 
+  defp orig_sha512_match_query(image_id, sha512) do
+    query =
+      Image
+      |> where(image_orig_sha512_hash: ^sha512)
+      |> select([i], i.id)
+      |> limit(1)
+
+    if image_id do
+      where(query, [i], i.id != ^image_id)
+    else
+      query
+    end
+  end
+
+  defp put_orig_sha512_match_id(%Multi{} = multi, %Ecto.Changeset{} = changeset) do
+    image_id = changeset.data.id
+    sha512 = Ecto.Changeset.fetch_field!(changeset, :image_orig_sha512_hash)
+
+    Multi.run(multi, :orig_sha512_match_id, fn repo, _ ->
+      {:ok, sha512 && repo.one(orig_sha512_match_query(image_id, sha512))}
+    end)
+  end
+
   defp repair_image(%Image{} = image) do
     Image
     |> where(id: ^image.id)
@@ -606,7 +620,13 @@ defmodule Philomena.Images do
       Tagging,
       fn %{locked_image_ids: image_ids, pairs: {added, _removed}} ->
         # Scope insertions to existing, requested images.
-        Enum.filter(added, &(&1.image_id in image_ids))
+        pairs =
+          added
+          |> Enum.filter(&(&1.image_id in image_ids))
+          |> Enum.map(&{&1.image_id, &1.tag_id})
+
+        from pair in unnest(pairs, image_id: :integer, tag_id: :integer),
+          select: %{image_id: pair.image_id, tag_id: pair.tag_id}
       end,
       on_conflict: :nothing,
       returning: [:image_id, :tag_id]
@@ -614,21 +634,15 @@ defmodule Philomena.Images do
     |> Multi.delete_all(:deleted_taggings, fn
       %{locked_image_ids: image_ids, pairs: {_added, removed}} ->
         # Scope deletions to existing, requested images.
-        removed
-        |> Enum.filter(&(&1.image_id in image_ids))
-        |> case do
-          [] ->
-            # The values API rejects an empty list.
-            from t in Tagging,
-              where: false,
-              select: [t.image_id, t.tag_id]
+        pairs =
+          removed
+          |> Enum.filter(&(&1.image_id in image_ids))
+          |> Enum.map(&{&1.image_id, &1.tag_id})
 
-          pairs ->
-            from t in Tagging,
-              join: pair in values(pairs, %{image_id: :integer, tag_id: :integer}),
-              on: t.image_id == pair.image_id and t.tag_id == pair.tag_id,
-              select: [t.image_id, t.tag_id]
-        end
+        from t in Tagging,
+          join: pair in unnest(pairs, image_id: :integer, tag_id: :integer),
+          on: t.image_id == pair.image_id and t.tag_id == pair.tag_id,
+          select: [t.image_id, t.tag_id]
     end)
     |> TagChanges.put_batch_tag_changes(:inserted_taggings, :deleted_taggings, attributes)
     |> Tags.put_batch_image_count_changes(:inserted_taggings, :deleted_taggings, :visible_images)
@@ -1278,7 +1292,7 @@ defmodule Philomena.Images do
     |> Notifications.put_migrate_image_notifications(image, duplicate_of_image)
     |> Interactions.migrate_loaded_images(image, duplicate_of_image)
     |> Multi.run(:notification, fn _repo, _changes ->
-      Notifications.broadcast_image_merge(image, duplicate_of_image)
+      Notifications.broadcast_image_merge(duplicate_of_image, image)
     end)
     |> Multi.on_commit(fn result ->
       reindex_image(duplicate_of_image)
@@ -1546,10 +1560,14 @@ defmodule Philomena.Images do
          {:ok, source_input_form} <-
            %SourceInputForm{}
            |> SourceInputForm.changeset(params)
-           |> SourceInputForm.apply(%Image{}) do
-      %{added: added_tag_names} = TagDiffer.diff_inputs(nil, tag_input_form.tag_input)
-      %{added: added_sources} = SourceDiffer.diff_inputs(nil, source_input_form.sources)
-
+           |> SourceInputForm.apply(%Image{}),
+         %{added: added_tag_names} = TagDiffer.diff_inputs(nil, tag_input_form.tag_input),
+         %{added: added_sources} = SourceDiffer.diff_inputs(nil, source_input_form.sources),
+         {:ok, _image} <-
+           %Image{}
+           |> Ecto.Changeset.change()
+           |> TagValidator.validate_added_tag_names(added_tag_names)
+           |> Ecto.Changeset.apply_action(:insert) do
       image_changeset =
         %Image{}
         |> Image.creation_changeset(params, actor)
@@ -1561,6 +1579,7 @@ defmodule Philomena.Images do
         fn -> RateLimiter.record_action(actor, :image_create, @image_create_window) end,
         fn -> RateLimiter.rollback_action(actor, :image_create) end
       )
+      |> put_orig_sha512_match_id(image_changeset)
       |> Tags.put_canonicalize_tag_name_sets([
         {:added_tags, added_tag_names, allow_insert_new?: true, expand_implications?: true}
       ])
@@ -1568,13 +1587,16 @@ defmodule Philomena.Images do
       |> Multi.insert(:image, fn
         %{
           canonical_tags: %{added_tags: added_tags},
-          dnp_tags: tags_with_dnp
+          dnp_tags: tags_with_dnp,
+          orig_sha512_match_id: orig_sha512_match_id
         } ->
           image_changeset
           |> Image.source_changeset(added_sources, [])
           |> Image.tag_changeset(added_tags, [])
           |> Image.dnp_changeset(user, tags_with_dnp)
+          |> Image.validate_orig_sha512_hash(orig_sha512_match_id)
       end)
+      |> apply_taggings(:image)
       |> Tags.put_image_count_delta(
         :added_tag_count,
         fn %{image: image} -> Enum.map(image.added_tags, & &1.id) end,
@@ -1588,7 +1610,7 @@ defmodule Philomena.Images do
         {:ok, %{image: %Image{} = image}} ->
           :ok = async_upload(image, upload)
 
-          image = Repo.preload(image, tags: :aliases)
+          image = Repo.preload(image, [tags: :aliases], force: true)
 
           broadcast_image_create(image)
 
@@ -2185,6 +2207,7 @@ defmodule Philomena.Images do
          {:ok, image} <- load_image_member(actor, :tamper, image_id),
          {:ok, user} <- Loader.fetch(User, user_id) do
       Multi.new()
+      |> Multi.lock_one(:locked_image, where(Image, id: ^image.id))
       |> ImageVotes.delete_vote_for_loaded_image(image, user)
       |> ModerationLogs.put_log(:moderation_log, actor, fn changes ->
         vote_type = deleted_vote_type(changes)
@@ -2200,6 +2223,82 @@ defmodule Philomena.Images do
       |> case do
         {:ok, _changes} -> {:ok, image}
         error -> error
+      end
+    end
+  end
+
+  @doc group: "Moderation and lifecycle"
+  @doc """
+  Removes canceling addition/removal pairs from an image's source history.
+  Unmatched changes and the image's current state are preserved.
+
+  ## Examples
+
+    iex> create_image_source_change_squash(moderator, image_id)
+    {:ok, %Image{}}
+
+    iex> create_image_source_change_squash(user, image_id)
+    {:error, :unauthorized}
+
+  """
+  @spec create_image_source_change_squash(Actor.t(), IntegerId.integer_id()) ::
+          {:ok, Image.t()} | {:error, :ban | :unauthorized | :not_found}
+  def create_image_source_change_squash(%Actor{} = actor, image_id) do
+    with :ok <- verify_write_access(actor),
+         :ok <- authorize(actor, :squash, SourceChange),
+         {:ok, image} <- Images.load_visible_image(actor, image_id) do
+      Multi.new()
+      |> Multi.lock_one(:image, where(Image, id: ^image.id))
+      |> SourceChanges.put_squash_source_changes(image.id)
+      |> Philomena.ModerationLogs.put_log(
+        :moderation_log,
+        actor,
+        "Image.SourceChange.Squash:create",
+        Philomena.ModerationLogs.Paths.image_path(image),
+        "Squashed source change history on image #{image.id}"
+      )
+      |> Multi.transact()
+      |> case do
+        {:ok, %{image: %Image{} = image}} ->
+          {:ok, image}
+      end
+    end
+  end
+
+  @doc group: "Moderation and lifecycle"
+  @doc """
+  Removes canceling addition/removal pairs from an image's tag history.
+  Unmatched changes and the image's current state are preserved.
+
+  ## Examples
+
+    iex> create_image_tag_change_squash(moderator, image_id)
+    {:ok, %Image{}}
+
+    iex> create_image_tag_change_squash(user, image_id)
+    {:error, :unauthorized}
+
+  """
+  @spec create_image_tag_change_squash(Actor.t(), Loader.integer_id()) ::
+          {:ok, Image.t()} | {:error, :ban | :unauthorized | :not_found}
+  def create_image_tag_change_squash(%Actor{} = actor, image_id) do
+    with :ok <- verify_write_access(actor),
+         :ok <- authorize(actor, :squash, TagChange),
+         {:ok, image} <- Images.load_visible_image(actor, image_id) do
+      Multi.new()
+      |> Multi.lock_one(:image, where(Image, id: ^image.id))
+      |> TagChanges.put_squash_tag_changes(image.id)
+      |> Philomena.ModerationLogs.put_log(
+        :moderation_log,
+        actor,
+        "Image.TagChange.Squash:create",
+        Philomena.ModerationLogs.Paths.image_path(image),
+        "Squashed tag change history on image #{image.id}"
+      )
+      |> Multi.transact()
+      |> case do
+        {:ok, %{image: %Image{} = image}} ->
+          {:ok, image}
       end
     end
   end
@@ -2399,12 +2498,22 @@ defmodule Philomena.Images do
   def update_image_file(%Actor{} = actor, image_id, upload) do
     with :ok <- verify_write_access(actor),
          {:ok, image} <- load_image_member(actor, :replace_file, image_id) do
-      Multi.new()
-      |> Multi.lock_one(:locked_image, where(Image, id: ^image.id))
-      |> Multi.update(:image, fn %{locked_image: image} ->
+      # TODO: replacement is fundamentally unsafe until previews have
+      # keys which are unique per instantiation of the original file.
+      image_changeset =
         image
         |> Image.changeset(%{})
         |> Uploader.analyze_upload(upload)
+
+      Multi.new()
+      |> put_orig_sha512_match_id(image_changeset)
+      |> Multi.lock_one(:locked_image, where(Image, id: ^image.id))
+      |> Multi.update(:image, fn
+        %{locked_image: image, orig_sha512_match_id: orig_sha512_match_id} ->
+          image
+          |> Image.changeset(%{})
+          |> Ecto.Changeset.merge(image_changeset)
+          |> Image.validate_orig_sha512_hash(orig_sha512_match_id)
       end)
       |> ModerationLogs.put_log(:moderation_log, actor, fn %{image: image} ->
         {"Image.File:update", Paths.image_path(image), "Updated file of image #{image.id}"}
@@ -2520,7 +2629,13 @@ defmodule Philomena.Images do
            %SourceInputForm{}
            |> SourceInputForm.changeset(attrs)
            |> SourceInputForm.apply(image) do
-      case update_loaded_sources(image, actor, source_input_form) do
+      %{added: added_sources, removed: removed_sources} =
+        SourceDiffer.diff_inputs(
+          source_input_form.old_sources,
+          source_input_form.sources
+        )
+
+      case update_loaded_sources(image, actor, added_sources, removed_sources) do
         {:ok, %Image{} = image} ->
           {:ok,
            %{
@@ -2669,8 +2784,18 @@ defmodule Philomena.Images do
          {:ok, tag_input_form} <-
            %TagInputForm{}
            |> TagInputForm.changeset(attrs)
-           |> TagInputForm.apply(image) do
-      case update_loaded_tags(image, actor, tag_input_form) do
+           |> TagInputForm.apply(image),
+         %{added: added_tag_names, removed: removed_tag_names} =
+           TagDiffer.diff_inputs(
+             tag_input_form.old_tag_input,
+             tag_input_form.tag_input
+           ),
+         {:ok, _image} <-
+           image
+           |> Ecto.Changeset.change()
+           |> TagValidator.validate_added_tag_names(added_tag_names)
+           |> Ecto.Changeset.apply_action(:update) do
+      case update_loaded_tags(image, actor, added_tag_names, removed_tag_names) do
         {:ok, %Image{} = image} ->
           {tag_change_count, tag_change_tag_count} = TagChanges.count_for_image(image)
 
@@ -3202,6 +3327,7 @@ defmodule Philomena.Images do
     with :ok <- verify_write_access(actor),
          {:ok, image} <- load_image_member(actor, :vote, image_id) do
       Multi.new()
+      |> Multi.lock_one(:locked_image, where(Image, id: ^image.id))
       |> ImageHides.delete_hide_for_loaded_image(image, actor.user)
       |> Multi.transact()
       |> case do
@@ -3267,6 +3393,7 @@ defmodule Philomena.Images do
            load_image_member(actor, :vote, image_id, [:sources, tags: :aliases]),
          :ok <- Filtering.verify_not_forced(actor, image) do
       Multi.new()
+      |> Multi.lock_one(:locked_image, where(Image, id: ^image.id))
       |> ImageFaves.delete_fave_for_loaded_image(image, user)
       |> Multi.transact()
       |> case do
@@ -3342,6 +3469,7 @@ defmodule Philomena.Images do
            load_image_member(actor, :vote, image_id, [:sources, tags: :aliases]),
          :ok <- Filtering.verify_not_forced(actor, image) do
       Multi.new()
+      |> Multi.lock_one(:locked_image, where(Image, id: ^image.id))
       |> ImageVotes.delete_vote_for_loaded_image(image, user)
       |> Multi.transact()
       |> case do

@@ -7,7 +7,7 @@ defmodule Philomena.ImagesTest do
 
   import Ecto.Query
 
-  alias Phoenix.Socket.Broadcast
+  alias Philomena.Events
   alias Philomena.Multi
   alias Philomena.ImageFaves
   alias Philomena.ImageFaves.ImageFave
@@ -25,15 +25,17 @@ defmodule Philomena.ImagesTest do
   alias Philomena.Notifications.ImageMergeNotification
   alias Philomena.Reports.Report
   alias Philomena.SourceChanges.SourceChange
+  alias Philomena.TagChanges
   alias Philomena.TagChanges.Limits
   alias Philomena.TagChanges.TagChange
+  alias Philomena.TagChanges.TagChangeTag
   alias Philomena.Images.Image
   alias Philomena.Images.ImagePage
   alias Philomena.Images.Search.Scope
+  alias Philomena.Images.Tagging
   alias Philomena.Tags.Tag
   alias PhilomenaQuery.Search
   alias PhilomenaQuery.SearchHelpers
-  alias PhilomenaWeb.Endpoint
 
   import Philomena.AsyncUpload
   import Philomena.GalleriesFixtures
@@ -43,6 +45,7 @@ defmodule Philomena.ImagesTest do
   import Philomena.AttributionFixtures
   import Philomena.CommentsFixtures
   import Philomena.RulesFixtures
+  import Philomena.TagChangesFixtures
   import Philomena.TagsFixtures
 
   # A truthy ban value in the shape production passes (the result of
@@ -91,10 +94,10 @@ defmodule Philomena.ImagesTest do
   end
 
   # Arranges a real unread image merge notification for `user`: subscribe the
-  # user to the target image, then merge a source image into it.
+  # user to the source image, then broadcast its merge into the target.
   defp arrange_merge_notification(image, user) do
     source = image_fixture()
-    {:ok, _} = Images.create_subscription(image, user)
+    {:ok, _} = Images.create_subscription(source, user)
     {:ok, _} = Notifications.broadcast_image_merge(image, source)
     :ok
   end
@@ -339,7 +342,63 @@ defmodule Philomena.ImagesTest do
     end
   end
 
+  describe "merge image notifications" do
+    test "notifies only source subscribers and clears on viewing the retained image" do
+      moderator = user_fixture()
+      source = image_fixture()
+      target = image_fixture()
+      source_subscriber = confirmed_user_fixture()
+      target_subscriber = confirmed_user_fixture()
+      shared_subscriber = confirmed_user_fixture()
+
+      for subscriber <- [source_subscriber, shared_subscriber] do
+        {:ok, _} = Images.create_subscription(source, subscriber)
+      end
+
+      for subscriber <- [target_subscriber, shared_subscriber] do
+        {:ok, _} = Images.create_subscription(target, subscriber)
+      end
+
+      assert {:ok, _} =
+               Multi.new()
+               |> Images.put_merge_image(source, target, moderator)
+               |> Multi.transact()
+
+      notifications = Repo.all(ImageMergeNotification)
+
+      assert Enum.sort(Enum.map(notifications, & &1.user_id)) ==
+               Enum.sort([source_subscriber.id, shared_subscriber.id])
+
+      assert Enum.all?(notifications, fn notification ->
+               notification.source_id == source.id and notification.target_id == target.id
+             end)
+
+      assert {:ok, _} = Images.create_image_read(actor(source_subscriber), target.id)
+      refute merge_notification?(target, source_subscriber)
+      assert merge_notification?(target, shared_subscriber)
+    end
+  end
+
   describe "merge_image/4 target updates" do
+    test "broadcasts the merged image and its target after commit" do
+      moderator = user_fixture()
+      source = image_fixture()
+      target = image_fixture()
+      :ok = Events.subscribe_events()
+      source_id = source.id
+      target_id = target.id
+
+      assert {:ok, _result} =
+               Multi.new()
+               |> Images.put_merge_image(source, target, moderator)
+               |> Multi.transact()
+
+      assert_receive %Events.ImageMerge{
+        image: %Image{id: ^source_id},
+        duplicate_of_image: %Image{id: ^target_id}
+      }
+    end
+
     test "combines the source image's sources into the target image" do
       moderator = user_fixture()
       source = image_fixture(sources: ["https://example.com/source"])
@@ -2668,20 +2727,21 @@ defmodule Philomena.ImagesTest do
     test "broadcasts the description and rendered image after persistence" do
       uploader = confirmed_user_fixture()
       image = image_fixture(user_id: uploader.id, description: "Old")
-      :ok = Endpoint.subscribe("firehose")
+      :ok = Events.subscribe_events()
+      image_id = image.id
 
       assert {:ok, {_image, "Old"}} =
                Images.update_image_description(actor(uploader), image.id, %{
                  "description" => "New"
                })
 
-      assert_receive %Broadcast{
-        event: "image:description_update",
-        payload: %{image_id: image_id, added: "New", removed: "Old"}
+      assert_receive %Events.ImageDescriptionUpdate{
+        image_id: ^image_id,
+        new_description: "New",
+        old_description: "Old"
       }
 
-      assert image_id == image.id
-      assert_receive %Broadcast{event: "image:update"}
+      assert_receive %Events.ImageUpdate{image: %Image{id: ^image_id}}
     end
 
     test "the uploader edits its own image, persisting the new description" do
@@ -3909,7 +3969,8 @@ defmodule Philomena.ImagesTest do
     test "broadcasts source and rendered image updates after persistence" do
       user = confirmed_user_fixture()
       image = image_fixture()
-      :ok = Endpoint.subscribe("firehose")
+      :ok = Events.subscribe_events()
+      image_id = image.id
 
       assert {:ok, _result} =
                Images.update_image_sources(
@@ -3918,13 +3979,13 @@ defmodule Philomena.ImagesTest do
                  add_source_attrs("https://example.test/source")
                )
 
-      assert_receive %Broadcast{
-        event: "image:source_update",
-        payload: %{image_id: image_id}
+      assert_receive %Events.ImageSourceUpdate{
+        image_id: ^image_id,
+        added_sources: ["https://example.test/source"],
+        removed_sources: []
       }
 
-      assert image_id == image.id
-      assert_receive %Broadcast{event: "image:update"}
+      assert_receive %Events.ImageUpdate{image: %Image{id: ^image_id}}
     end
 
     test "a signed-in actor adds a source, recording an attributed change and bumping stats" do
@@ -4140,10 +4201,51 @@ defmodule Philomena.ImagesTest do
       :ok
     end
 
+    @tag timeout: 120_000
+    test "allows exactly 6000 tags on a single image" do
+      image = image_fixture()
+      names = for n <- 1..5_999, do: "single image bulk tag #{n}"
+      tag_input = Enum.join(["safe" | names], ", ")
+
+      assert {:ok, _} =
+               Images.update_image_tags(
+                 actor(admin_user_fixture()),
+                 image.id,
+                 tag_attrs("safe", tag_input)
+               )
+
+      assert MapSet.new(image_tag_names(image)) == MapSet.new(["safe" | names])
+      assert Repo.aggregate(Philomena.TagChanges.TagChangeTag, :count) == 5_999
+
+      assert Repo.aggregate(
+               from(t in Tag, where: t.name in ^names and t.images_count == 1),
+               :count
+             ) ==
+               5_999
+    end
+
+    test "returns a tag form error above 6000 tags and rolls back new tags" do
+      image = image_fixture()
+      names = for n <- 1..6_000, do: "over limit tag #{n}"
+
+      assert {:error, changeset} =
+               Images.update_image_tags(
+                 actor(admin_user_fixture()),
+                 image.id,
+                 tag_attrs("safe", Enum.join(["safe" | names], ", "))
+               )
+
+      assert "must contain at most 6000 tags" in errors_on(changeset).tag_input
+      assert image_tag_names(image) == ["safe"]
+      assert Repo.aggregate(Tag, :count) == 1
+      assert Repo.aggregate(TagChange, :count) == 0
+    end
+
     test "broadcasts tag and rendered image updates after persistence" do
       user = confirmed_user_fixture()
       image = image_fixture()
-      :ok = Endpoint.subscribe("firehose")
+      :ok = Events.subscribe_events()
+      image_id = image.id
 
       assert {:ok, _result} =
                Images.update_image_tags(
@@ -4152,14 +4254,21 @@ defmodule Philomena.ImagesTest do
                  tag_attrs("safe", "safe, broadcast tag, another broadcast tag")
                )
 
-      assert_receive %Broadcast{
-        event: "image:tag_update",
-        payload: %{image_id: image_id, added: added}
+      assert_receive %Events.ImageTagUpdate{
+        image_id: ^image_id,
+        added_tag_names: added,
+        removed_tag_names: []
       }
 
-      assert image_id == image.id
       assert Enum.sort(added) == ["another broadcast tag", "broadcast tag"]
-      assert_receive %Broadcast{event: "image:update"}
+
+      assert_receive %Events.ImageUpdate{image: %Image{id: ^image_id, tags: tags}}
+
+      assert Enum.sort(Enum.map(tags, & &1.name)) == [
+               "another broadcast tag",
+               "broadcast tag",
+               "safe"
+             ]
     end
 
     test "a signed-in actor changes tags, recording an attributed change and bumping stats" do
@@ -4738,7 +4847,7 @@ defmodule Philomena.ImagesTest do
 
     test "a normal actor uploads an image and the row exists" do
       actor = actor(confirmed_user_fixture())
-      :ok = Endpoint.subscribe("firehose")
+      :ok = Events.subscribe_events()
 
       assert {:ok, %Image{} = image} =
                Images.create_image(
@@ -4750,12 +4859,8 @@ defmodule Philomena.ImagesTest do
       assert Repo.get(Image, image.id)
       assert source_urls(image) == []
 
-      assert_receive %Broadcast{
-        event: "image:create",
-        payload: %{image: %{id: image_id}}
-      }
-
-      assert image_id == image.id
+      image_id = image.id
+      assert_receive %Events.ImageCreate{image: %Image{id: ^image_id}}
       await_async_upload()
     end
 
@@ -4908,6 +5013,46 @@ defmodule Philomena.ImagesTest do
     end
   end
 
+  describe "large batch tag changes" do
+    @tag timeout: 120_000
+    test "batch tagging and reversion preserve pairs beyond the parameter limit" do
+      actor = actor(admin_user_fixture())
+      tags = for _ <- 1..128, do: tag_fixture()
+      images = for _ <- 1..256, do: image_fixture(tags: "")
+      image_ids = Enum.map(images, & &1.id)
+      tag_names = Enum.map_join(tags, ", ", & &1.name)
+      attributes = %{user_id: actor.user.id, ip: actor.ip, fingerprint: actor.fingerprint}
+
+      # 32k pairs requires 65k parameters in a single values query
+      assert {:ok, %{succeeded: 256, failed: 0}} =
+               Images.update_batch_tags(actor, %{image_ids: image_ids, tag_list: tag_names})
+
+      assert Repo.aggregate(Tagging, :count) == 32_768
+      assert Repo.aggregate(TagChangeTag, :count) == 32_768
+      assert Enum.all?(Repo.all(Tag), &(&1.images_count == 256))
+
+      ids = Repo.all(from c in TagChange, select: c.id)
+      assert {:ok, _} = TagChanges.revert_for_worker(ids, attributes)
+      assert Repo.aggregate(Tagging, :count) == 0
+      assert Repo.aggregate(TagChangeTag, :count) == 65_536
+      assert Enum.all?(Repo.all(Tag), &(&1.images_count == 0))
+
+      # Exercise insertion side of reversion
+      removal_ids = Repo.all(from c in TagChange, where: c.id not in ^ids, select: c.id)
+      assert {:ok, _} = TagChanges.revert_for_worker(removal_ids, attributes)
+      assert Repo.aggregate(Tagging, :count) == 32_768
+
+      removed_names = Enum.map_join(tags, ", ", &("-" <> &1.name))
+
+      assert {:ok, %{succeeded: 256, failed: 0}} =
+               Images.update_batch_tags(actor, %{image_ids: image_ids, tag_list: removed_names})
+
+      assert Repo.aggregate(Tagging, :count) == 0
+      assert Repo.aggregate(TagChangeTag, :count) == 131_072
+      assert Enum.all?(Repo.all(Tag), &(&1.images_count == 0))
+    end
+  end
+
   describe "list_approval_queue/2" do
     test "a moderator gets the unapproved images, oldest first, with tags preloaded" do
       approved = image_fixture(approved: true)
@@ -4965,17 +5110,17 @@ defmodule Philomena.ImagesTest do
       assert result == %{succeeded: 1, failed: 0}
       assert "batchadd" in image_tag_names(image)
 
-      :ok = Endpoint.subscribe("firehose")
+      :ok = Events.subscribe_events()
+      image_id = image.id
 
       assert {:ok, _result} =
                Images.update_batch_tags(actor, %{tag_list: "-batchadd", image_ids: [image.id]})
 
-      assert_receive %Broadcast{
-        event: "image:batch_tag_update",
-        payload: %{image_ids: [image_id], added: [], removed: ["batchadd"]}
+      assert_receive %Events.ImageBatchUpdate{
+        image_ids: [^image_id],
+        added_tag_names: [],
+        removed_tag_names: ["batchadd"]
       }
-
-      assert image_id == image.id
 
       log = Repo.one!(from log in ModerationLog, order_by: [desc: log.id], limit: 1)
       assert log.user_id == admin.id
@@ -5042,7 +5187,7 @@ defmodule Philomena.ImagesTest do
       visible = image_fixture(tags: "safe, removeme")
       hidden = image_fixture(tags: "safe, removeme", hidden_from_users: true)
       added = tag_fixture(name: "batchadd")
-      :ok = Endpoint.subscribe("firehose")
+      :ok = Events.subscribe_events()
 
       assert {:ok, %{succeeded: 1, failed: 1}} =
                Images.update_batch_tags(actor(user), %{
@@ -5058,9 +5203,10 @@ defmodule Philomena.ImagesTest do
       refute Repo.exists?(from change in TagChange, where: change.image_id == ^hidden.id)
       assert only_moderation_log!().body == "Batch tagged 'batchadd, -removeme' on 1 images"
 
-      assert_receive %Broadcast{
-        event: "image:batch_tag_update",
-        payload: %{image_ids: [image_id]}
+      assert_receive %Events.ImageBatchUpdate{
+        image_ids: [image_id],
+        added_tag_names: ["batchadd"],
+        removed_tag_names: ["removeme"]
       }
 
       assert image_id == visible.id
@@ -5130,7 +5276,7 @@ defmodule Philomena.ImagesTest do
     test "processes image IDs in chunks of 1,000" do
       actor = actor(admin_user_fixture())
       tag_fixture(%{name: "batchadd"})
-      :ok = Endpoint.subscribe("firehose")
+      :ok = Events.subscribe_events()
 
       image_ids = Enum.to_list(2_000_000_000..2_000_001_000)
 
@@ -5139,8 +5285,18 @@ defmodule Philomena.ImagesTest do
 
       assert result == %{succeeded: 0, failed: 1_001}
       assert moderation_log_count() == 2
-      assert_receive %Broadcast{event: "image:batch_tag_update", payload: %{image_ids: []}}
-      assert_receive %Broadcast{event: "image:batch_tag_update", payload: %{image_ids: []}}
+
+      assert_receive %Events.ImageBatchUpdate{
+        image_ids: [],
+        added_tag_names: ["batchadd"],
+        removed_tag_names: []
+      }
+
+      assert_receive %Events.ImageBatchUpdate{
+        image_ids: [],
+        added_tag_names: ["batchadd"],
+        removed_tag_names: []
+      }
     end
 
     test "a non-castable id returns the form changeset" do
@@ -5199,6 +5355,90 @@ defmodule Philomena.ImagesTest do
       refute "batchhiddentag" in image_tag_names(hidden)
       assert "batchhiddentag" in image_tag_names(visible)
       assert Repo.get_by!(Tag, name: "batchhiddentag").images_count == 1
+    end
+  end
+
+  describe "create_image_source_change_squash/2" do
+    test "cancels a removal and revert, preserving the original source change and other images" do
+      image = image_fixture()
+      other = image_fixture()
+      contributor = user_fixture()
+      first = source_change_fixture(image, %{user_id: contributor.id}) |> Repo.reload!()
+      removed = source_change_fixture(image, %{added: false})
+      reverted = source_change_fixture(image)
+      unrelated = source_change_fixture(other, %{added: false})
+      moderator = actor(moderator_user_fixture())
+
+      assert {:ok, _} = Images.create_image_source_change_squash(moderator, image.id)
+      assert Repo.get!(SourceChange, first.id) == first
+      refute Repo.get(SourceChange, removed.id)
+      refute Repo.get(SourceChange, reverted.id)
+      assert Repo.get(SourceChange, unrelated.id)
+      assert {:ok, _} = Images.create_image_source_change_squash(moderator, image.id)
+    end
+  end
+
+  describe "create_image_tag_change_squash/2" do
+    test "removes canceled rows across deletion batches" do
+      base_tags = "safe, base one, base two"
+      image = image_fixture(tags: base_tags)
+      moderator = actor(moderator_user_fixture())
+      added_tags = Enum.map_join(1..1_001, ", ", &"squash batch tag #{&1}")
+      tag_input = base_tags <> ", " <> added_tags
+
+      assert {:ok, _} =
+               Images.update_image_tags(moderator, image.id, %{
+                 "old_tag_input" => base_tags,
+                 "tag_input" => tag_input
+               })
+
+      assert {:ok, _} =
+               Images.update_image_tags(moderator, image.id, %{
+                 "old_tag_input" => tag_input,
+                 "tag_input" => base_tags
+               })
+
+      assert Repo.aggregate(from(c in TagChange, where: c.image_id == ^image.id), :count) == 2
+      assert {:ok, _} = Images.create_image_tag_change_squash(moderator, image.id)
+      refute Repo.exists?(from c in TagChange, where: c.image_id == ^image.id)
+      assert {:ok, _} = Images.create_image_tag_change_squash(moderator, image.id)
+    end
+
+    test "cancels a removal and revert, preserving the original tag change" do
+      image = image_fixture(tags: "safe, base one, base two")
+      tag = tag_fixture()
+      user = moderator_user_fixture()
+      contributor = user_fixture()
+      first = create_tag_change!(image, tag, contributor, true)
+      removed = create_tag_change!(image, tag, user, false)
+      reverted = create_tag_change!(image, tag, user, true)
+
+      assert {:ok, _} = Images.create_image_tag_change_squash(actor(user), image.id)
+      assert Repo.get!(TagChange, first.id) == first
+      refute Repo.get(TagChange, removed.id)
+      refute Repo.get(TagChange, reverted.id)
+      assert {:ok, _} = Images.create_image_tag_change_squash(actor(user), image.id)
+    end
+
+    test "preserves the unmatched part of a batch" do
+      image = image_fixture(tags: "safe, base one, base two")
+      user = moderator_user_fixture()
+      tag = tag_fixture()
+      kept = tag_fixture()
+
+      {:ok, _} =
+        Images.update_image_tags(actor(user), image.id, %{
+          "old_tag_input" => "safe, base one, base two",
+          "tag_input" => "safe, base one, base two, #{tag.name}, #{kept.name}"
+        })
+
+      batch = Repo.one!(from c in TagChange, where: c.image_id == ^image.id)
+      removed = create_tag_change!(image, tag, user, false)
+
+      assert {:ok, _} = Images.create_image_tag_change_squash(actor(user), image.id)
+      refute Repo.get(TagChange, removed.id)
+      remaining = Repo.get!(TagChange, batch.id) |> Repo.preload(:tag_change_tags)
+      assert Enum.map(remaining.tag_change_tags, & &1.tag_id) == [kept.id]
     end
   end
 

@@ -78,7 +78,7 @@ defmodule PhilomenaWeb.Router do
     resources "/registrations", RegistrationController, only: [:new, :create], singleton: true
     resources "/confirmations", ConfirmationController, only: [:new, :create]
     resources "/passwords", PasswordController, only: [:new, :create, :edit, :update]
-    resources "/unlocks", UnlockController, only: [:new, :create, :show]
+    resources "/unlocks", UnlockController, only: [:show]
     resources "/reactivations", ReactivationController, only: [:show, :update]
   end
 
@@ -324,7 +324,7 @@ defmodule PhilomenaWeb.Router do
     scope "/admin", Admin, as: :admin do
       resources "/reports", ReportController, only: [:index, :show] do
         resources "/claim", Report.ClaimController, only: [:create, :delete], singleton: true
-        resources "/close", Report.CloseController, only: [:create], singleton: true
+        resources "/close", Report.CloseController, only: [:create, :delete], singleton: true
       end
 
       resources "/approvals", ApprovalController, only: [:index]
@@ -447,6 +447,15 @@ defmodule PhilomenaWeb.Router do
       resources "/tags", Image.TagController, only: [:update], singleton: true
       resources "/sources", Image.SourceController, only: [:update], singleton: true
       resources "/source_changes", Image.SourceChangeController, only: [:index]
+
+      resources "/source_changes/squash", Image.SourceChange.SquashController,
+        only: [:create],
+        singleton: true
+
+      resources "/tag_changes/squash", Image.TagChange.SquashController,
+        only: [:create],
+        singleton: true
+
       resources "/tag_changes", Image.TagChangeController, only: [:index]
       resources "/description", Image.DescriptionController, only: [:update], singleton: true
       resources "/navigate", Image.NavigateController, only: [:index]

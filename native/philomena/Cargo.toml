@@ -17,11 +17,9 @@ members = [
 
 [dependencies]
 base64 = "0.23"
-comrak = { git = "https://github.com/philomena-dev/comrak", branch = "philomena-0.59.0.1", default-features = false }
-http = "1.5"
+comrak = { git = "https://github.com/philomena-dev/comrak", branch = "philomena-1.4.0", default-features = false }
 jemallocator = { version = "0.5", features = ["disable_initial_exec_tls"] }
 mediaproc = { path = "./mediaproc" }
-regex = "1.13"
 ring = "0.17"
 rustler = "0.39"
 similar = { version = "3.2", features = ["inline", "unicode"] }

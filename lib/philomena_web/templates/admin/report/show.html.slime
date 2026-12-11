@@ -14,10 +14,11 @@ article.block.communication
         br
         = render PhilomenaWeb.UserAttributionView, "_anon_user_title.html", object: @report, conn: @conn
       p
-        = @report.rule.name
-        |  (
-        = @report.rule.title
-        | )
+        => @report.rule.name
+        = if present?(@report.rule.title) do
+          | (
+          = @report.rule.title
+          | )
       .communication__body__text
         =<> @body
 
@@ -52,5 +53,8 @@ p
       => link "Release", to: ~p"/admin/reports/#{@report}/claim", class: "button", data: [method: "delete"]
     - else
       => link "Claim", to: ~p"/admin/reports/#{@report}/claim", class: "button", data: [method: "post"]
+
+  - else
+    => link "Reopen", to: ~p"/admin/reports/#{@report}/close", class: "button", data: [method: "delete"]
 
 = link "Back", to: ~p"/admin/reports", class: "button button-link"
