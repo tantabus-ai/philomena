@@ -8,9 +8,6 @@ defmodule PhilomenaWeb.SessionController do
   plug PhilomenaWeb.CaptchaPlug when action in [:new, :create]
   plug PhilomenaWeb.CheckCaptchaPlug when action in [:create]
 
-  plug PhilomenaWeb.CaptchaPlug when action in [:new, :create]
-  plug PhilomenaWeb.CheckCaptchaPlug when action in [:create]
-
   def new(conn, _params) do
     render(conn, "new.html", error_message: nil)
   end
